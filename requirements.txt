@@ -1,0 +1,4 @@
+pillow>=10.0.0
+pillow-heif>=0.16.0
+send2trash>=1.8.2
+pyinstaller>=6.0.0
