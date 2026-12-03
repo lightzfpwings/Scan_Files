@@ -3,6 +3,9 @@
   <h1>Scan_Files</h1>
   <p><strong>Windows 文件夹逻辑树、分类透视与图片质检工具</strong></p>
   <p><em>Logical Folder Tree, Category Pivot &amp; Intra-Folder Image Quality Inspector for Windows</em></p>
+  <p>
+    <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a>
+  </p>
 </div>
 
 ---
@@ -34,6 +37,9 @@ Scan_Files/
 ├── Scan_Files.spec           # PyInstaller 打包配置
 ├── build_exe.bat             # Windows 一键打包脚本（输出 dist\Scan_Files.exe）
 ├── requirements.txt          # 运行与打包依赖
+├── README.md                 # 中文说明文档
+├── README.en.md              # English documentation
+├── LICENSE                   # MIT 开源协议
 ├── assets/
 │   ├── app_icon.ico          # Windows 窗口与可执行文件多尺寸图标
 │   └── app_icon.png          # 应用高分辨率图标原图
