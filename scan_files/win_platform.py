@@ -113,12 +113,15 @@ class SHFILEOPSTRUCTW(ctypes.Structure):
 
 # Bind Win32 APIs only on Windows so the core package (scanner, junk rules, CLI, tests)
 # stays importable on other platforms.
+# Use private WinDLL instances: setting argtypes on the shared `ctypes.windll.shell32` function
+# objects breaks other libraries (Send2Trash passes its own SHFILEOPSTRUCTW and then fails with
+# "TypeError: expected LP_SHFILEOPSTRUCTW instance").
 if os.name == "nt":
-    _SHELL32 = ctypes.windll.shell32
+    _SHELL32 = ctypes.WinDLL("shell32")
     _SHELL32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
     _SHELL32.SHFileOperationW.restype = ctypes.c_int
 
-    _KERNEL32 = ctypes.windll.kernel32
+    _KERNEL32 = ctypes.WinDLL("kernel32")
     _KERNEL32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
     _KERNEL32.GetDriveTypeW.restype = wintypes.UINT
 else:
@@ -151,17 +154,19 @@ def move_to_recycle_bin(file_path: str, lang: str = "zh") -> tuple[bool, str]:
     if is_network_path(abs_path):
         return False, d["rec_net_unsupported"]
 
-    if _send2trash is not None:
+    if _SHELL32 is None:
+        # Non-Windows (development/tests): Send2Trash uses the desktop trash.
+        if _send2trash is None:
+            return False, d["rec_fail"].format(code="send2trash")
         try:
             _send2trash(abs_path)
-            if not os.path.exists(abs_path):
-                return True, d["rec_ok"]
         except Exception as exc:
             return False, str(exc)
+        return (True, d["rec_ok"]) if not os.path.exists(abs_path) else (False, d["rec_fail"].format(code="send2trash"))
 
-    if _SHELL32 is None:
-        return False, d["rec_fail"].format(code="send2trash")
-
+    # Windows: always use our own SHFileOperation call. Unlike Send2Trash it sets
+    # FOF_WANTNUKEWARNING, so an item that cannot go to the Recycle Bin (too large, drive without
+    # a Recycle Bin) triggers a confirmation instead of being silently deleted for good.
     if len(abs_path) >= 260:
         return False, d["rec_long_path"]
 

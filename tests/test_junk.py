@@ -395,6 +395,28 @@ class TestReviewRound(JunkTestBase):
         self.assertEqual(rc, 2)
 
 
+@unittest.skipUnless(os.name == "nt", "real Recycle Bin test runs on Windows only")
+class TestRealRecycleBin(unittest.TestCase):
+    """Calls the real Windows Recycle Bin (regression: ctypes argtypes clash with Send2Trash)."""
+
+    def test_recycle_file_and_folder(self) -> None:
+        import send2trash  # noqa: F401  (imported first, as in the app, to reproduce the clash)
+        from scan_files.win_platform import move_to_recycle_bin
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "sf_recycle_test.tmp"
+            f.write_bytes(b"x")
+            d = Path(td) / "sf_recycle_dir"
+            (d / "sub").mkdir(parents=True)
+            (d / "sub" / "a.txt").write_bytes(b"y")
+            ok, msg = move_to_recycle_bin(str(f), lang="en")
+            self.assertTrue(ok, msg)
+            self.assertFalse(f.exists())
+            ok, msg = move_to_recycle_bin(str(d), lang="en")
+            self.assertTrue(ok, msg)
+            self.assertFalse(d.exists())
+
+
 class TestScannerSafety(unittest.TestCase):
     def test_symlinked_dir_not_followed_and_unreadable_counted(self) -> None:
         with tempfile.TemporaryDirectory() as td:

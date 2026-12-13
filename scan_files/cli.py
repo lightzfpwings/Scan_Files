@@ -231,6 +231,9 @@ def cmd_top(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="scan_files", description="Scan_Files command line (junk scan / clean / top)")
+    from . import __version__
+
+    p.add_argument("--version", action="version", version=f"Scan_Files {__version__}")
     p.add_argument("--lang", choices=["zh", "en"], default="zh")
     sub = p.add_subparsers(dest="cmd", required=True)
 

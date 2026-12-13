@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .app import FolderScannerApp
 
-__all__ = ["FolderScannerApp"]
+__version__ = "1.1.0"
+
+__all__ = ["FolderScannerApp", "__version__"]
 
 
 def __getattr__(name: str):
