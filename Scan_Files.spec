@@ -4,8 +4,12 @@ from PyInstaller.utils.hooks import collect_all
 datas = [('assets/app_icon.ico', 'assets')]
 binaries = []
 hiddenimports = []
-tmp_ret = collect_all('pillow_heif')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+try:  # HEIC/HEIF/AVIF support is optional
+    import pillow_heif  # noqa: F401
+    tmp_ret = collect_all('pillow_heif')
+    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+except ImportError:
+    pass
 
 
 a = Analysis(

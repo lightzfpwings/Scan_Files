@@ -24,41 +24,12 @@ if defined SCAN_FILES_PYTHON (
 
 echo Using Python: %PY_EXE%
 
-set "EXTRA_ARGS="
-"%PY_EXE%" -c "import pillow_heif" >nul 2>&1 && set "EXTRA_ARGS=--collect-all pillow_heif"
-
-"%PY_EXE%" -m PyInstaller ^
-    --noconfirm ^
-    --clean ^
-    --windowed ^
-    --onefile ^
-    --paths "." ^
-    --name "Scan_Files" ^
-    --icon "assets\app_icon.ico" ^
-    --add-data "assets\app_icon.ico;assets" ^
-    %EXTRA_ARGS% ^
-    Scan_Files.pyw
+REM Build both executables from the checked-in spec (GUI: Scan_Files.exe, console: Scan_Files_CLI.exe).
+REM Using the spec keeps it unchanged; passing options on the command line would regenerate it.
+"%PY_EXE%" -m PyInstaller --noconfirm --clean Scan_Files.spec
 
 if errorlevel 1 (
     echo [ERROR] Build failed!
-    exit /b 1
-)
-
-echo.
-echo Building console tool Scan_Files_CLI.exe ...
-"%PY_EXE%" -m PyInstaller ^
-    --noconfirm ^
-    --console ^
-    --onefile ^
-    --paths "." ^
-    --name "Scan_Files_CLI" ^
-    --icon "assets\app_icon.ico" ^
-    --exclude-module tkinter ^
-    --exclude-module PIL ^
-    Scan_Files_CLI.py
-
-if errorlevel 1 (
-    echo [ERROR] CLI build failed!
     exit /b 1
 )
 
