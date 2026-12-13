@@ -139,7 +139,7 @@ def cmd_junk(args) -> int:
 
 
 def cmd_clean(args) -> int:
-    from .junk_scan import clean_targets, load_report, select_clean_targets
+    from .junk_scan import clean_targets, keep_paths_of, load_report, select_clean_targets
     from .win_platform import move_to_recycle_bin
 
     try:
@@ -156,6 +156,9 @@ def cmd_clean(args) -> int:
         if bad:
             _out(tr("cli_err_category", cats=", ".join(sorted(bad)), valid=", ".join(JUNK_CATEGORIES)))
             return 2
+    if args.include_unselected and not cats:
+        _out(tr("cli_err_unselected_needs_cat"))
+        return 2
     targets = select_clean_targets(report, categories=cats, use_selected=not args.include_unselected)
     total_b = sum(int(t.get("size", 0)) for t in targets)
     _out(tr("cli_clean_plan", n=len(targets), size=format_bytes(total_b)))
@@ -187,6 +190,7 @@ def cmd_clean(args) -> int:
     results = clean_targets(
         targets, roots=report.get("roots", []), rules=rules,
         recycle=lambda p: move_to_recycle_bin(p, lang=_lang), on_item=on_item,
+        keep_paths=keep_paths_of(report.get("items", [])),
     )
     ok = [r for r in results if r.ok]
     _out(tr("cli_clean_done", ok=len(ok), size=format_bytes(sum(r.size for r in ok)), fail=len(results) - len(ok)))
@@ -194,7 +198,7 @@ def cmd_clean(args) -> int:
 
 
 _REFUSALS = {"is_scan_root", "is_drive_root", "protected", "missing", "changed", "contains_protected",
-             "contains_link", "unreadable"}
+             "contains_link", "unreadable", "is_kept_copy", "keep_missing"}
 
 
 def cmd_top(args) -> int:

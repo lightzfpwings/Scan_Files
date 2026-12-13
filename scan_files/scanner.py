@@ -100,6 +100,7 @@ def scan_folders_worker(
     Windows, and skips thread-pool allocation entirely in fast_tree mode.
     """
     seen_dirs: set[str] = set()
+    rec_by_key: dict[str, dict] = {}
     dir_records: list[dict] = []
     all_files: list[dict] = []
     scan_err: Exception | None = None
@@ -156,6 +157,10 @@ def scan_folders_worker(
                         scandir_it = os.scandir(norm_dir)
                     except OSError:
                         progress.note_skipped_dir(norm_dir)
+                        # The parent is NOT really empty: junk cleaning must never recycle it as a whole.
+                        parent_rec = rec_by_key.get(normcase(abspath(parent_dir))) if parent_dir else None
+                        if parent_rec is not None:
+                            parent_rec["unreadable"] = parent_rec.get("unreadable", 0) + 1
                         continue
 
                     dir_rec = {
@@ -165,6 +170,7 @@ def scan_folders_worker(
                         "depth": depth,
                     }
                     dir_records.append(dir_rec)
+                    rec_by_key[norm_key] = dir_rec
                     progress.dirs += 1
 
                     norm_dir_lower = norm_dir.lower()
@@ -177,6 +183,8 @@ def scan_folders_worker(
                             try:
                                 is_dir = entry.is_dir(follow_symlinks=False)
                             except OSError:
+                                progress.skipped_files += 1
+                                dir_rec["unreadable"] = dir_rec.get("unreadable", 0) + 1
                                 continue
 
                             if is_dir:
@@ -205,6 +213,7 @@ def scan_folders_worker(
                                 mtime_str = fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M")
                             except (OSError, OverflowError, ValueError):
                                 progress.skipped_files += 1
+                                dir_rec["unreadable"] = dir_rec.get("unreadable", 0) + 1
                                 continue
 
                             full_path = entry.path

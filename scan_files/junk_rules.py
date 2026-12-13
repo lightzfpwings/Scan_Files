@@ -324,7 +324,7 @@ def analyze_junk(
         agg[k] = [size, cnt, newest, active]
 
     # "Tainted" dirs may never be flagged as a whole: they are/contain something protected,
-    # a cache root, or an NTFS junction. Their children are still evaluated individually.
+    # a cache root, an NTFS junction, or something the scan could not read. Their children are still evaluated individually.
     tainted: set[str] = set()
 
     def taint_up(key: str) -> None:
@@ -339,7 +339,7 @@ def analyze_junk(
     for p in c.protected + c.cache_roots:
         taint_up(p)
     for k, rec in dir_keys.items():
-        if rec.get("junctions") or (c.protected_patterns and _is_protected(k, c)):
+        if rec.get("junctions") or rec.get("unreadable") or (c.protected_patterns and _is_protected(k, c)):
             taint_up(k)
     if c.protected_patterns:
         for fk_dir, flist in files_by_dir.items():

@@ -10,7 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from .constants import format_bytes
 from .junk_rules import JUNK_CATEGORIES, RISK_SAFE, load_rules
-from .junk_scan import JunkReport, clean_targets
+from .junk_scan import JunkReport, clean_targets, keep_paths_of
 from .win_platform import move_to_recycle_bin
 
 
@@ -271,6 +271,7 @@ def open_junk_dialog(app, report: JunkReport) -> None:
         lang = app.lang
         target_dicts = [t.to_dict() for t in targets]
         roots = list(report.roots)
+        keep_paths = keep_paths_of(items)
 
         def on_item(i: int, n: int, _res) -> None:
             if (i % 10 == 0 or i == n) and not app._closing:
@@ -283,7 +284,8 @@ def open_junk_dialog(app, report: JunkReport) -> None:
             results = []
             try:
                 results = clean_targets(target_dicts, roots=roots, rules=rules,
-                                        recycle=lambda p: move_to_recycle_bin(p, lang=lang), on_item=on_item)
+                                        recycle=lambda p: move_to_recycle_bin(p, lang=lang), on_item=on_item,
+                                        keep_paths=keep_paths)
             finally:
                 if not app._closing:
                     try:

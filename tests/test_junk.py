@@ -20,6 +20,7 @@ from scan_files.junk_rules import DEFAULT_RULES, analyze_junk, expand_env, is_pa
 from scan_files.junk_scan import (
     clean_targets,
     compute_top_dirs,
+    keep_paths_of,
     load_report,
     run_junk_scan,
     select_clean_targets,
@@ -346,6 +347,52 @@ class TestRegressionsFromRealScan(JunkTestBase):
         self.assertEqual(items["__pycache__"].reason, "cache_root_recent")
         self.assertFalse(items["__pycache__"].selected)
         self.assertFalse(items["f.tmp"].selected)
+
+
+class TestReviewRound(JunkTestBase):
+    """Second review pass before publishing."""
+
+    def test_unreadable_child_taints_parent(self) -> None:
+        (self.root / "looks_empty").mkdir()
+        dirs, files, _ = _scan(str(self.root))
+        for rec in dirs:
+            if Path(rec["path"]).name == "looks_empty":
+                rec["unreadable"] = 1  # what the scanner records when a child folder cannot be opened
+        items = analyze_junk([str(self.root)], dirs, files, self.rules)
+        self.assertFalse(any(Path(it.path).name == "looks_empty" for it in items))
+
+    def test_empty_dir_refused_if_files_appeared(self) -> None:
+        item = {"path": str(self.root / "empty"), "kind": "dir", "category": "empty_dir"}
+        (self.root / "empty" / "nested" / "Thumbs.db").write_bytes(b"x")
+        self.assertIsNone(verify_target(item, [str(self.root)], self.rules))
+        (self.root / "empty" / "nested" / "new_report.docx").write_bytes(b"x")
+        self.assertEqual(verify_target(item, [str(self.root)], self.rules), "changed")
+
+    def test_duplicate_copy_needs_kept_copy(self) -> None:
+        data = os.urandom(4096)
+        keep = self.root / "keep.bin"
+        dup = self.root / "dup.bin"
+        keep.write_bytes(data)
+        dup.write_bytes(data)
+        st = os.stat(dup)
+        keep_item = {"category": "duplicate", "group": 1, "keep": True, "path": str(keep), "size": 4096}
+        dup_item = {"category": "duplicate", "group": 1, "keep": False, "path": str(dup), "size": 4096,
+                    "kind": "file", "mtime": st.st_mtime}
+        kp = keep_paths_of([keep_item, dup_item])
+        self.assertIsNone(verify_target(dup_item, [], self.rules, keep_paths=kp))
+        self.assertEqual(verify_target(keep_item, [], self.rules, keep_paths=kp), "is_kept_copy")
+        self.assertEqual(verify_target(dup_item, [], self.rules, keep_paths={}), "keep_missing")
+        keep.unlink()
+        self.assertEqual(verify_target(dup_item, [], self.rules, keep_paths=kp), "keep_missing")
+
+    def test_cli_include_unselected_requires_category(self) -> None:
+        out = Path(self._tmp.name) / "r.json"
+        cfg = Path(self._tmp.name) / "rules.json"
+        cfg.write_text(json.dumps(self.rules), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli_main(["junk", str(self.root), "-o", str(out), "--no-dupes", "--config", str(cfg)])
+            rc = cli_main(["clean", str(out), "--include-unselected", "--config", str(cfg)])
+        self.assertEqual(rc, 2)
 
 
 class TestScannerSafety(unittest.TestCase):

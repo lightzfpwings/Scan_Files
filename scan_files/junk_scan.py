@@ -213,8 +213,15 @@ def _is_link_dir(path: str) -> bool:
     return bool(isj and isj(path))
 
 
-def _dir_hazard(path: str, compiled) -> str | None:
-    """Walk a folder before recycling it as a whole: refuse if anything inside is protected or a link."""
+def _is_trivial_file(name: str, compiled) -> bool:
+    """Files that do not make a folder 'non-empty' (Thumbs.db, ~$ lock files, ...)."""
+    low = name.lower()
+    return low == "desktop.ini" or low in compiled.temp_names or low.startswith(compiled.temp_prefixes)
+
+
+def _dir_hazard(path: str, compiled, require_empty: bool = False) -> str | None:
+    """Walk a folder before recycling it as a whole: refuse if anything inside is protected or a link,
+    or (for empty-folder items) if real files appeared since the scan."""
     key = path_key(path)
     if any(p != key and _under(p, key) for p in compiled.protected):
         return "contains_protected"
@@ -235,14 +242,40 @@ def _dir_hazard(path: str, compiled) -> str | None:
                         return "contains_protected"
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
+                    elif require_empty and not _is_trivial_file(entry.name, compiled):
+                        return "changed"
                 except OSError:
                     return "unreadable"
     return None
 
 
-def verify_target(item: dict, roots: list[str], rules: dict, compiled=None) -> str | None:
+def keep_paths_of(items: list) -> dict[int, dict]:
+    """Duplicate group id -> the item (dict) suggested to keep."""
+    out: dict[int, dict] = {}
+    for it in items:
+        d = it if isinstance(it, dict) else it.to_dict()
+        if d.get("category") == "duplicate" and d.get("keep") and d.get("group") is not None:
+            out[int(d["group"])] = d
+    return out
+
+
+def verify_target(item: dict, roots: list[str], rules: dict, compiled=None,
+                  keep_paths: dict[int, dict] | None = None) -> str | None:
     """Return a refusal reason, or None if the item is still safe to recycle."""
     compiled = compiled if compiled is not None else compile_rules(rules)
+    if item.get("keep"):
+        return "is_kept_copy"
+    if item.get("category") == "duplicate":
+        # Only remove a copy while the kept copy still exists unchanged.
+        keep = (keep_paths or {}).get(int(item.get("group") or -1))
+        if keep is None:
+            return "keep_missing"
+        try:
+            kst = os.stat(keep["path"])
+        except OSError:
+            return "keep_missing"
+        if kst.st_size != item.get("size") or path_key(keep["path"]) == path_key(item["path"]):
+            return "keep_missing"
     p = item["path"]
     k = path_key(p)
     if any(k == path_key(r) for r in roots):
@@ -256,7 +289,7 @@ def verify_target(item: dict, roots: list[str], rules: dict, compiled=None) -> s
             return "missing"
         if _is_link_dir(p):
             return "contains_link"
-        return _dir_hazard(p, compiled)
+        return _dir_hazard(p, compiled, require_empty=item.get("category") == "empty_dir")
     try:
         st = os.stat(p)
     except OSError:
@@ -274,6 +307,7 @@ def clean_targets(
     recycle: Callable[[str], tuple[bool, str]],
     on_item: Callable[[int, int, CleanResult], None] | None = None,
     stop_event: threading.Event | None = None,
+    keep_paths: dict[int, dict] | None = None,
 ) -> list[CleanResult]:
     """Move targets to the Recycle Bin via `recycle` after re-verifying each one. Never deletes permanently."""
     results: list[CleanResult] = []
@@ -282,7 +316,7 @@ def clean_targets(
     for i, it in enumerate(targets, 1):
         if stop_event is not None and stop_event.is_set():
             break
-        refusal = verify_target(it, roots, rules, compiled)
+        refusal = verify_target(it, roots, rules, compiled, keep_paths)
         if refusal:
             res = CleanResult(it["path"], False, refusal, 0)
         else:
