@@ -13,14 +13,16 @@ from .constants import SCAN_MODE_FAST
 from .duplicates import duplicate_items, find_duplicates
 from .junk_rules import (
     JunkItem,
+    _is_protected,
+    _under,
     analyze_junk,
+    compile_rules,
     duplicate_candidates,
-    is_path_protected,
     load_rules,
     path_key,
     summarize,
 )
-from .scanner import ScanProgress, scan_folders_worker
+from .scanner import ScanProgress, is_junction_entry, scan_folders_worker
 
 REPORT_VERSION = 1
 _MTIME_TOLERANCE_S = 2.0
@@ -204,20 +206,57 @@ def select_clean_targets(report: dict, *, categories: set[str] | None = None, us
     return out
 
 
-def verify_target(item: dict, roots: list[str], rules: dict) -> str | None:
+def _is_link_dir(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+    isj = getattr(os.path, "isjunction", None)  # Python 3.12+
+    return bool(isj and isj(path))
+
+
+def _dir_hazard(path: str, compiled) -> str | None:
+    """Walk a folder before recycling it as a whole: refuse if anything inside is protected or a link."""
+    key = path_key(path)
+    if any(p != key and _under(p, key) for p in compiled.protected):
+        return "contains_protected"
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            return "unreadable"
+        with it:
+            for entry in it:
+                try:
+                    if entry.is_symlink() or (entry.is_dir(follow_symlinks=False) and is_junction_entry(entry)):
+                        return "contains_link"
+                    ek = path_key(entry.path)
+                    if _is_protected(ek, compiled):
+                        return "contains_protected"
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                except OSError:
+                    return "unreadable"
+    return None
+
+
+def verify_target(item: dict, roots: list[str], rules: dict, compiled=None) -> str | None:
     """Return a refusal reason, or None if the item is still safe to recycle."""
+    compiled = compiled if compiled is not None else compile_rules(rules)
     p = item["path"]
     k = path_key(p)
     if any(k == path_key(r) for r in roots):
         return "is_scan_root"
     if len(k) <= 3:  # e.g. "c:\\" or "/"
         return "is_drive_root"
-    if is_path_protected(p, rules):
+    if _is_protected(k, compiled):
         return "protected"
     if item.get("kind") == "dir":
         if not os.path.isdir(p):
             return "missing"
-        return None
+        if _is_link_dir(p):
+            return "contains_link"
+        return _dir_hazard(p, compiled)
     try:
         st = os.stat(p)
     except OSError:
@@ -239,10 +278,11 @@ def clean_targets(
     """Move targets to the Recycle Bin via `recycle` after re-verifying each one. Never deletes permanently."""
     results: list[CleanResult] = []
     total = len(targets)
+    compiled = compile_rules(rules)
     for i, it in enumerate(targets, 1):
         if stop_event is not None and stop_event.is_set():
             break
-        refusal = verify_target(it, roots, rules)
+        refusal = verify_target(it, roots, rules, compiled)
         if refusal:
             res = CleanResult(it["path"], False, refusal, 0)
         else:

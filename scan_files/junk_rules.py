@@ -28,7 +28,8 @@ CONFIG_FILENAME = "junk_rules.json"
 
 DEFAULT_RULES: dict = {
     # --- temp files (safe) ---
-    "temp_exts": [".tmp", ".temp", ".chk", ".gid", "._mp", ".crdownload", ".partial"],
+    # NOTE: no ".chk" — it is also Gaussian's checkpoint format (real research data).
+    "temp_exts": [".tmp", ".temp", ".gid", "._mp", ".crdownload", ".partial"],
     "temp_names": ["thumbs.db", "ehthumbs.db", ".ds_store"],
     "temp_prefixes": ["~$", "~wrl"],
     # --- logs & crash dumps (review: some apps keep useful logs) ---
@@ -50,6 +51,8 @@ DEFAULT_RULES: dict = {
         "%LOCALAPPDATA%\\Microsoft\\Windows\\WER",
         "%PROGRAMDATA%\\Microsoft\\Windows\\WER",
     ],
+    # cache-root content newer than this is still listed but not pre-selected (may be in use)
+    "cache_root_min_age_days": 2,
     # --- directories flagged as a whole by name ---
     "cache_dir_names_safe": ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"],
     "cache_dir_names_review": [
@@ -64,7 +67,7 @@ DEFAULT_RULES: dict = {
     # --- large files not modified for a long time (review) ---
     "large_old_min_mb": 500,
     "large_old_min_age_days": 365,
-    # --- empty directories (safe) ---
+    # --- empty directories (review: project/template skeletons are often intentionally empty) ---
     "flag_empty_dirs": True,
     # --- duplicates (review) ---
     "duplicate_min_kb": 1024,
@@ -208,6 +211,7 @@ class _Compiled:
     large_bytes: int
     large_age_s: float
     flag_empty: bool
+    cache_root_age_s: float
     protected: list[str]
     protected_patterns: list[str]
     extra: dict = field(default_factory=dict)
@@ -242,6 +246,7 @@ def compile_rules(rules: dict) -> _Compiled:
         large_bytes=int(float(rules.get("large_old_min_mb", 500)) * 1024 * 1024),
         large_age_s=float(rules.get("large_old_min_age_days", 365)) * 86400,
         flag_empty=bool(rules.get("flag_empty_dirs", True)),
+        cache_root_age_s=float(rules.get("cache_root_min_age_days", 2)) * 86400,
         protected=_expand_keys(rules.get("protected_paths")),
         protected_patterns=_lower_list(rules.get("protected_patterns")),
     )
@@ -311,6 +316,31 @@ def analyze_junk(
                 newest = max(newest, a[2])
         agg[k] = [size, cnt, newest]
 
+    # "Tainted" dirs may never be flagged as a whole: they are/contain something protected,
+    # a cache root, or an NTFS junction. Their children are still evaluated individually.
+    tainted: set[str] = set()
+
+    def taint_up(key: str) -> None:
+        cur = key
+        while cur and cur not in tainted:
+            tainted.add(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+    for p in c.protected + c.cache_roots:
+        taint_up(p)
+    for k, rec in dir_keys.items():
+        if rec.get("junctions") or (c.protected_patterns and _is_protected(k, c)):
+            taint_up(k)
+    if c.protected_patterns:
+        for fk_dir, flist in files_by_dir.items():
+            if fk_dir in tainted:
+                continue
+            if any(fnmatch.fnmatchcase(path_key(f["full_path"]), pat) for f in flist for pat in c.protected_patterns):
+                taint_up(fk_dir)
+
     claimed: set[str] = set()  # dir keys already covered by an item (skip everything under them)
 
     def is_claimed(key: str) -> bool:
@@ -330,21 +360,26 @@ def analyze_junk(
                               selected=(risk == RISK_SAFE)))
         claimed.add(key)
 
+    def cache_child_risk(newest: float) -> tuple[str, str]:
+        if newest and now - newest < c.cache_root_age_s:
+            return RISK_REVIEW, "cache_root_recent"
+        return RISK_SAFE, "cache_root_child"
+
     for k in sorted(dir_keys, key=lambda x: x.count(os.sep)):  # shallowest first
         if k in root_keys or is_claimed(k):
             continue
-        if k in c.cache_roots or _is_protected(k, c):
+        if k in tainted or _is_protected(k, c):
             continue
         croot = _cache_root_of(k, c)
         name = os.path.basename(k)
         if croot is not None and os.path.dirname(k) == croot:
-            add_dir(k, "cache", RISK_SAFE, "cache_root_child")
+            add_dir(k, "cache", *cache_child_risk(agg.get(k, [0, 0, 0.0])[2]))
         elif name in c.cache_safe_names:
             add_dir(k, "cache", RISK_SAFE, "cache_dir_safe")
         elif name in c.cache_review_names:
             add_dir(k, "cache", RISK_REVIEW, "cache_dir_review")
         elif c.flag_empty and agg.get(k, [0, 0])[1] == 0:
-            add_dir(k, "empty_dir", RISK_SAFE, "empty_dir")
+            add_dir(k, "empty_dir", RISK_REVIEW, "empty_dir")
 
     # ---- 2. File-level items ----
     def in_download_dir(folder_key: str) -> bool:
@@ -374,7 +409,8 @@ def analyze_junk(
 
         cat = risk = reason = None
         if croot is not None and folder_key == croot:
-            cat, risk, reason = "cache", RISK_SAFE, "cache_root_child"
+            cat = "cache"
+            risk, reason = cache_child_risk(mtime)
         elif ext in c.temp_exts or name in c.temp_names or name.startswith(c.temp_prefixes):
             cat, risk, reason = "temp", RISK_SAFE, "temp_file"
         elif ext in c.log_exts:

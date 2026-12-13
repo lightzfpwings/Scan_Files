@@ -193,7 +193,8 @@ def cmd_clean(args) -> int:
     return 0 if len(ok) == len(results) else 1
 
 
-_REFUSALS = {"is_scan_root", "is_drive_root", "protected", "missing", "changed"}
+_REFUSALS = {"is_scan_root", "is_drive_root", "protected", "missing", "changed", "contains_protected",
+             "contains_link", "unreadable"}
 
 
 def cmd_top(args) -> int:

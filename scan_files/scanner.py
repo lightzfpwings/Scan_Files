@@ -158,12 +158,13 @@ def scan_folders_worker(
                         progress.note_skipped_dir(norm_dir)
                         continue
 
-                    dir_records.append({
+                    dir_rec = {
                         "path": norm_dir,
                         "parent": parent_dir,
                         "root": norm_root,
                         "depth": depth,
-                    })
+                    }
+                    dir_records.append(dir_rec)
                     progress.dirs += 1
 
                     norm_dir_lower = norm_dir.lower()
@@ -181,6 +182,9 @@ def scan_folders_worker(
                             if is_dir:
                                 if is_junction_entry(entry):
                                     progress.junctions += 1
+                                    # Remember it: a folder holding a junction is never "empty" and must
+                                    # not be recycled as a whole by junk cleaning.
+                                    dir_rec["junctions"] = dir_rec.get("junctions", 0) + 1
                                     continue
                                 subdirs.append(entry.path)
                                 continue

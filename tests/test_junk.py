@@ -235,6 +235,69 @@ class TestPipelineAndClean(JunkTestBase):
         self.assertTrue((self.root / "a.tmp").exists())
 
 
+class TestRegressionsFromRealScan(JunkTestBase):
+    """Issues found scanning a real D:\\Personal and %TEMP% on Windows."""
+
+    def test_gaussian_chk_not_temp_and_empty_dirs_not_preselected(self) -> None:
+        (self.root / "calc").mkdir()
+        (self.root / "calc" / "S1_optfreq.chk").write_bytes(b"g" * 64)
+        dirs, files, _ = _scan(str(self.root))
+        items = analyze_junk([str(self.root)], dirs, files, self.rules)
+        self.assertFalse(any(it.path.endswith(".chk") for it in items))
+        empties = [it for it in items if it.category == "empty_dir"]
+        self.assertTrue(empties)
+        self.assertTrue(all(it.risk == "review" and not it.selected for it in empties))
+
+    def test_protected_child_blocks_parent_dir_item(self) -> None:
+        guarded = self.root / "tool" / "cache" / "precious"
+        guarded.mkdir(parents=True)
+        (guarded / "data.bin").write_bytes(b"p" * 10)
+        (self.root / "tool" / "cache" / "junk.bin").write_bytes(b"j" * 10)
+        (self.root / "skeleton" / "precious2").mkdir(parents=True)  # empty, but protected inside
+        rules = dict(self.rules)
+        rules["protected_paths"] = list(self.rules["protected_paths"]) + [str(guarded),
+                                                                          str(self.root / "skeleton" / "precious2")]
+        dirs, files, _ = _scan(str(self.root))
+        items = analyze_junk([str(self.root)], dirs, files, rules)
+        paths = {Path(it.path).relative_to(self.root).as_posix() for it in items}
+        self.assertNotIn("tool/cache", paths)
+        self.assertNotIn("skeleton", paths)
+        self.assertFalse(any(p.startswith("tool/cache/precious") for p in paths))
+
+        # Clean-time re-check also refuses a folder that contains a protected path.
+        refusal = verify_target({"path": str(self.root / "tool" / "cache"), "kind": "dir"}, [str(self.root)], rules)
+        self.assertEqual(refusal, "contains_protected")
+
+    def test_junction_holder_not_empty_and_link_refused(self) -> None:
+        (self.root / "holder").mkdir()
+        dirs, files, _ = _scan(str(self.root))
+        for rec in dirs:
+            if Path(rec["path"]).name == "holder":
+                rec["junctions"] = 1  # what the scanner records on Windows for a skipped junction
+        items = analyze_junk([str(self.root)], dirs, files, self.rules)
+        self.assertFalse(any(Path(it.path).name == "holder" for it in items))
+
+        (self.root / "linkhost").mkdir()
+        try:
+            os.symlink(self.root / "docs", self.root / "linkhost" / "alias", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return
+        refusal = verify_target({"path": str(self.root / "linkhost"), "kind": "dir"}, [str(self.root)], self.rules)
+        self.assertEqual(refusal, "contains_link")
+
+    def test_recent_temp_content_not_preselected(self) -> None:
+        old_dir = self.root / "fake_temp" / "old_sess"
+        old_dir.mkdir()
+        (old_dir / "o.bin").write_bytes(b"o")
+        os.utime(old_dir / "o.bin", (OLD, OLD))
+        dirs, files, _ = _scan(str(self.root))
+        items = {Path(it.path).name: it for it in analyze_junk([str(self.root)], dirs, files, self.rules)}
+        self.assertTrue(items["old_sess"].selected)
+        self.assertEqual(items["sess1"].reason, "cache_root_recent")
+        self.assertFalse(items["sess1"].selected)
+        self.assertFalse(items["loose.dat"].selected)
+
+
 class TestScannerSafety(unittest.TestCase):
     def test_symlinked_dir_not_followed_and_unreadable_counted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
