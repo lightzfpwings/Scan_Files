@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 import threading
@@ -16,6 +16,9 @@ from .image_inspector import format_exc_detail, inspect_image_file
 
 _TEMP_FILENAMES = frozenset({"thumbs.db", "desktop.ini"})
 _IMG_BATCH_LIMIT = 48
+_MAX_SKIP_SAMPLES = 200
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
 
 @dataclass(slots=True)
@@ -23,6 +26,38 @@ class ScanProgress:
     dirs: int = 0
     files: int = 0
     corrupt: int = 0
+    skipped_dirs: int = 0
+    skipped_files: int = 0
+    junctions: int = 0
+    skipped_samples: list[str] = field(default_factory=list)
+
+    def note_skipped_dir(self, path: str) -> None:
+        self.skipped_dirs += 1
+        if len(self.skipped_samples) < _MAX_SKIP_SAMPLES:
+            self.skipped_samples.append(path)
+
+
+def is_junction_entry(entry: os.DirEntry) -> bool:
+    """
+    True for NTFS junctions / mount points. These alias another directory, so following them
+    double-counts sizes (e.g. 'C:\\Users\\x\\Application Data'). Cloud placeholders such as
+    OneDrive folders are also reparse points, so only the mount-point tag is treated as a junction.
+    """
+    fn = getattr(entry, "is_junction", None)  # Python 3.12+
+    if fn is not None:
+        try:
+            return bool(fn())
+        except OSError:
+            return False
+    if os.name != "nt":
+        return False
+    try:
+        attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+        if not attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        return getattr(os.lstat(entry.path), "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
 
 
 def _make_error_img_info(ext: str, verify_corrupt: bool, exc: BaseException) -> dict:
@@ -120,6 +155,7 @@ def scan_folders_worker(
                     try:
                         scandir_it = os.scandir(norm_dir)
                     except OSError:
+                        progress.note_skipped_dir(norm_dir)
                         continue
 
                     dir_records.append({
@@ -143,6 +179,9 @@ def scan_folders_worker(
                                 continue
 
                             if is_dir:
+                                if is_junction_entry(entry):
+                                    progress.junctions += 1
+                                    continue
                                 subdirs.append(entry.path)
                                 continue
 
@@ -158,6 +197,7 @@ def scan_folders_worker(
                                 mtime_ts = st.st_mtime
                                 mtime_str = fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M")
                             except (OSError, OverflowError, ValueError):
+                                progress.skipped_files += 1
                                 continue
 
                             full_path = entry.path

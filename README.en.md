@@ -23,6 +23,12 @@
   - **Intra-Folder Compression Detection**: Compares intact raster images against same-folder peer baselines across resolution drop, low bits-per-pixel (BPP), stripped EXIF/ICC metadata, and increased JPEG quantization step (supports `HEIC`/`HEIF`/`AVIF`).
 - **Safe Batch Cleanup**:
   - Dedicated review dialog for corrupted and suspected compressed images with double-click Explorer reveal; defaults to moving files to the Windows Recycle Bin via `send2trash` / Win32 API and blocks silent permanent deletion on network shares.
+- **Junk File Analysis (new)**:
+  - Rule-based detection of temp files, system/app caches, logs & crash dumps, empty folders, old installers in download folders, large files untouched for a long time, and byte-identical **duplicates** (size → head/tail sample hash → full hash, hard links excluded).
+  - Every item carries a risk level: "Safe" items are pre-selected, "Review" items are not; each duplicate group keeps its oldest copy. A built-in protected list (system folders, Program Files, `.git`, Gradle/Maven caches, Chrome on-device AI model, ...) can be extended via `junk_rules.json`.
+  - Every item is re-verified before cleaning (modified files, protected paths and scan roots are refused) and items are **only moved to the Recycle Bin**.
+- **Command Line Mode (new)**: `python -m scan_files` / `Scan_Files_CLI.exe` produce reports without the GUI, for scripts or AI assistants.
+- **More Accurate Scanning (new)**: NTFS junctions are skipped to avoid double-counted sizes; folders/files skipped for lack of access are counted and reported.
 - **Multi-Format Export & Modern Desktop UI**:
   - Exports logical trees as Unicode text (`.txt`), Markdown (`.md`), or hierarchical `.csv`, plus Excel-compatible UTF-8 BOM `.csv` reports for Folder Summary and File Details.
   - Instant Chinese / English UI switching, Per-Monitor DPI scaling, high-refresh-rate animations, and 4x supersampled duotone icons.
@@ -34,6 +40,8 @@
 ```text
 Scan_Files/
 ├── Scan_Files.pyw            # Application entry point (Windows DPI & AppUserModelID init)
+├── Scan_Files_CLI.py         # Console entry (built as Scan_Files_CLI.exe)
+├── junk_rules.example.json   # Example junk rules config
 ├── Scan_Files.spec           # PyInstaller build specification
 ├── build_exe.bat             # One-click Windows EXE build script (outputs dist\Scan_Files.exe)
 ├── requirements.txt          # Runtime & build dependencies
@@ -43,7 +51,7 @@ Scan_Files/
 ├── assets/
 │   ├── app_icon.ico          # Multi-size Windows app & EXE icon
 │   └── app_icon.png          # High-resolution icon source
-├── scan_files/               # Modular core & custom UI package (25 modules)
+├── scan_files/               # Modular core & custom UI package (31 modules)
 │   ├── app.py                # Main application orchestrator (FolderScannerApp)
 │   ├── scanner.py            # Single-pass os.scandir scanner & on-demand image verifier
 │   ├── folder_tree_index.py  # Logical folder tree, inverted index & pruning engine
@@ -52,6 +60,11 @@ Scan_Files/
 │   ├── exporter.py           # Tree / Folder Summary / File Details exporters
 │   ├── tree_serializer.py    # Unicode box-drawing text & hierarchical CSV serializers
 │   ├── clean_dialog.py       # Flagged image review & safe Recycle Bin cleanup dialog
+│   ├── junk_rules.py         # Junk rules, protected list & junk_rules.json loading
+│   ├── duplicates.py         # Duplicate detection (sample hash + full hash)
+│   ├── junk_scan.py          # Headless scan → analyze → report → verified clean pipeline
+│   ├── junk_dialog.py        # Junk review & Recycle Bin cleanup dialog
+│   ├── cli.py / __main__.py  # Command line entry (junk / clean / top)
 │   ├── folder_tree_panel.py  # Logical tree panel & context menus
 │   ├── pivot_panel.py        # Category pivot sidebar
 │   ├── table_views.py        # Flat summary/detail table filtering & frame-paced rendering
@@ -87,13 +100,32 @@ pip install -r requirements.txt
 python Scan_Files.pyw
 ```
 
-#### 3. Run unit tests
+#### 3. Junk analysis (GUI)
+
+After a scan, click "Junk Analysis" (top right). Filter by risk/category, tick items, and move them to the Recycle Bin, or save the report as JSON.
+
+#### 4. Junk analysis (command line)
+
+```bash
+# Report only, never deletes
+python -m scan_files --lang en junk D:\ C:\Users\me -o report.json
+# Preview what would be cleaned (only items with "selected": true; edit the JSON to change)
+python -m scan_files --lang en clean report.json --category temp,cache
+# Execute (Recycle Bin only)
+python -m scan_files --lang en clean report.json --apply
+# Largest folders
+python -m scan_files --lang en top D:\ -n 30 --depth 2
+```
+
+Custom rules: copy `junk_rules.example.json` to `junk_rules.json` next to the exe (repo root when running from source) or to `%APPDATA%\Scan_Files\`.
+
+#### 5. Run unit tests
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-#### 4. Build standalone EXE
+#### 6. Build standalone EXE
 
 Run the build script (automatically resolves `SCAN_FILES_PYTHON`, active `CONDA_PREFIX`, `.venv` / `venv`, or system `python`):
 
@@ -107,7 +139,7 @@ Or build directly from `Scan_Files.spec`:
 pyinstaller --noconfirm --clean Scan_Files.spec
 ```
 
-The standalone executable will be generated at `dist/Scan_Files.exe`.
+`dist/` will contain `Scan_Files.exe` (GUI) and `Scan_Files_CLI.exe` (console).
 
 ---
 

@@ -1,0 +1,16 @@
+{
+  "_comment": "复制为 junk_rules.json（放在 Scan_Files.exe / Scan_Files_CLI.exe 旁边，或 %APPDATA%\\Scan_Files\\）即可生效。protected_paths / protected_patterns 会追加到内置保护名单；其他键会覆盖内置默认值。路径可用 %LOCALAPPDATA% 等环境变量。",
+  "protected_paths": [
+    "D:\\Example\\Keep\\This\\Folder"
+  ],
+  "protected_patterns": [
+    "*\\texlive*"
+  ],
+  "installer_min_age_days": 30,
+  "large_old_min_mb": 500,
+  "large_old_min_age_days": 365,
+  "duplicate_min_kb": 1024,
+  "download_dirs": [
+    "%USERPROFILE%\\Downloads"
+  ]
+}

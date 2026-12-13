@@ -45,5 +45,23 @@ if errorlevel 1 (
 )
 
 echo.
-echo [OK] Build succeeded: dist\Scan_Files.exe
+echo Building console tool Scan_Files_CLI.exe ...
+"%PY_EXE%" -m PyInstaller ^
+    --noconfirm ^
+    --console ^
+    --onefile ^
+    --paths "." ^
+    --name "Scan_Files_CLI" ^
+    --icon "assets\app_icon.ico" ^
+    --exclude-module tkinter ^
+    --exclude-module PIL ^
+    Scan_Files_CLI.py
+
+if errorlevel 1 (
+    echo [ERROR] CLI build failed!
+    exit /b 1
+)
+
+echo.
+echo [OK] Build succeeded: dist\Scan_Files.exe + dist\Scan_Files_CLI.exe
 endlocal

@@ -1,0 +1,263 @@
+"""Tests for junk rules, duplicate detection, report/clean pipeline and the CLI."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from scan_files.cli import main as cli_main
+from scan_files.constants import SCAN_MODE_FAST
+from scan_files.duplicates import duplicate_items, find_duplicates
+from scan_files.junk_rules import DEFAULT_RULES, analyze_junk, expand_env, is_path_protected, load_rules
+from scan_files.junk_scan import (
+    clean_targets,
+    compute_top_dirs,
+    load_report,
+    run_junk_scan,
+    select_clean_targets,
+    verify_target,
+)
+from scan_files.scanner import ScanProgress, scan_folders_worker
+
+OLD = time.time() - 400 * 86400
+
+
+def _scan(root: str):
+    prog = ScanProgress()
+    dirs, files, _stopped, err = scan_folders_worker(
+        [root], img_exts=set(), excel_exts=set(), custom_exts=set(), ignore_temp=False,
+        scan_mode=SCAN_MODE_FAST, verify_corrupt=False, check_compress=False,
+        stop_event=threading.Event(), is_closing=lambda: False, progress=prog,
+    )
+    assert err is None
+    return dirs, files, prog
+
+
+class JunkTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "scan"
+        r = self.root
+        (r / "proj" / "__pycache__").mkdir(parents=True)
+        (r / "proj" / "__pycache__" / "m.pyc").write_bytes(b"x" * 10)
+        (r / "app" / "Cache").mkdir(parents=True)
+        (r / "app" / "Cache" / "blob").write_bytes(b"c" * 50)
+        (r / "empty" / "nested").mkdir(parents=True)
+        (r / "keep_me" / "inner").mkdir(parents=True)  # protected empty dir
+        (r / "Downloads").mkdir()
+        (r / "Downloads" / "setup.exe").write_bytes(b"e" * 100)
+        os.utime(r / "Downloads" / "setup.exe", (OLD, OLD))
+        (r / "Downloads" / "fresh.exe").write_bytes(b"f" * 100)
+        (r / "a.tmp").write_bytes(b"t")
+        (r / "~$doc.docx").write_bytes(b"t")
+        (r / "crash.dmp").write_bytes(b"d" * 30)
+        (r / "video.mkv").write_bytes(b"v" * 4096)
+        os.utime(r / "video.mkv", (OLD, OLD))
+        (r / "docs").mkdir()
+        (r / "docs" / "report.pdf").write_bytes(b"%PDF" + b"1" * 3000)
+        (r / "fake_temp").mkdir()
+        (r / "fake_temp" / "sess1").mkdir()
+        (r / "fake_temp" / "sess1" / "x.bin").write_bytes(b"s" * 20)
+        (r / "fake_temp" / "loose.dat").write_bytes(b"l" * 5)
+        self.rules = json.loads(json.dumps(DEFAULT_RULES))
+        self.rules["cache_roots"] = [str(r / "fake_temp")]
+        self.rules["download_dirs"] = []
+        self.rules["large_old_min_mb"] = 0.002  # ~2 KB
+        self.rules["protected_paths"] = list(self.rules["protected_paths"]) + [str(r / "keep_me")]
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+
+class TestJunkRules(JunkTestBase):
+    def test_categories(self) -> None:
+        dirs, files, _ = _scan(str(self.root))
+        items = analyze_junk([str(self.root)], dirs, files, self.rules)
+        by_path = {Path(it.path).relative_to(self.root).as_posix(): it for it in items}
+
+        self.assertEqual(by_path["proj/__pycache__"].category, "cache")
+        self.assertEqual(by_path["proj/__pycache__"].risk, "safe")
+        self.assertEqual(by_path["app/Cache"].risk, "review")
+        self.assertEqual(by_path["app/Cache"].size, 50)
+        self.assertEqual(by_path["empty"].category, "empty_dir")
+        self.assertNotIn("empty/nested", by_path)  # only the topmost empty dir
+        self.assertNotIn("keep_me", by_path)  # protected
+        self.assertEqual(by_path["Downloads/setup.exe"].category, "old_installer")
+        self.assertNotIn("Downloads/fresh.exe", by_path)
+        self.assertEqual(by_path["a.tmp"].category, "temp")
+        self.assertEqual(by_path["~$doc.docx"].category, "temp")
+        self.assertEqual(by_path["crash.dmp"].category, "log_dump")
+        self.assertEqual(by_path["video.mkv"].category, "large_old")
+        self.assertNotIn("docs/report.pdf", by_path)  # large but recent
+        # cache root: children flagged, root itself kept
+        self.assertEqual(by_path["fake_temp/sess1"].category, "cache")
+        self.assertEqual(by_path["fake_temp/loose.dat"].category, "cache")
+        self.assertNotIn("fake_temp", by_path)
+        self.assertNotIn("fake_temp/sess1/x.bin", by_path)
+        # safe items pre-selected, review items not
+        self.assertTrue(by_path["a.tmp"].selected)
+        self.assertFalse(by_path["crash.dmp"].selected)
+
+    def test_cache_root_beats_broader_protection(self) -> None:
+        rules = dict(self.rules)
+        rules["protected_paths"] = [str(self.root)]
+        dirs, files, _ = _scan(str(self.root))
+        items = analyze_junk([str(self.root)], dirs, files, rules)
+        paths = {Path(it.path).relative_to(self.root).as_posix() for it in items}
+        self.assertEqual(paths, {"fake_temp/sess1", "fake_temp/loose.dat"})
+
+    def test_expand_env_and_config_merge(self) -> None:
+        with mock.patch.dict(os.environ, {"SF_TEST_DIR": "/x/y"}):
+            self.assertEqual(expand_env("%SF_TEST_DIR%\\z"), os.path.join("/x/y", "z") if os.sep == "/" else "/x/y\\z")
+        self.assertIsNone(expand_env("%SF_SURELY_UNDEFINED_VAR%\\a"))
+
+        cfg = Path(self._tmp.name) / "rules.json"
+        cfg.write_text(json.dumps({"_comment": "x", "protected_paths": ["/opt/mine"], "large_old_min_mb": 10}),
+                       encoding="utf-8")
+        rules, used = load_rules(str(cfg))
+        self.assertEqual(used, str(cfg))
+        self.assertIn("/opt/mine", rules["protected_paths"])
+        self.assertIn("%WINDIR%\\System32", rules["protected_paths"])  # defaults kept
+        self.assertEqual(rules["large_old_min_mb"], 10)
+        with self.assertRaises(ValueError):
+            load_rules(str(Path(self._tmp.name) / "missing.json"))
+
+    def test_git_dirs_protected(self) -> None:
+        (self.root / "repo" / ".git" / "objects").mkdir(parents=True)
+        (self.root / "repo" / ".git" / "index.tmp").write_bytes(b"x")
+        dirs, files, _ = _scan(str(self.root))
+        items = analyze_junk([str(self.root)], dirs, files, self.rules)
+        self.assertFalse(any(".git" in it.path for it in items))
+        self.assertTrue(is_path_protected(str(self.root / "repo" / ".git" / "objects"), self.rules))
+
+
+class TestDuplicates(unittest.TestCase):
+    def test_find_and_keep_oldest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            data = os.urandom(300 * 1024)
+            (d / "a.bin").write_bytes(data)
+            (d / "b.bin").write_bytes(data)
+            (d / "c.bin").write_bytes(data[:-1] + bytes([data[-1] ^ 1]))  # same size, differs at end
+            (d / "small1").write_bytes(b"s" * 100)
+            (d / "small2").write_bytes(b"s" * 100)
+            os.utime(d / "b.bin", (OLD, OLD))
+            try:
+                os.link(d / "a.bin", d / "a_link.bin")  # hard link: same data, not a duplicate
+            except OSError:
+                pass
+            _dirs, files, _ = _scan(td)
+            groups = find_duplicates(files, min_size=1024)
+            self.assertEqual(len(groups), 1)
+            names = sorted(Path(f["full_path"]).name for f in groups[0])
+            self.assertEqual(len(names), 2)
+            self.assertIn("b.bin", names)
+            items = duplicate_items(groups)
+            keep = [it for it in items if it.keep]
+            self.assertEqual(len(keep), 1)
+            self.assertEqual(Path(keep[0].path).name, "b.bin")
+            self.assertTrue(all(not it.selected for it in items))
+
+            groups_small = find_duplicates(files, min_size=10)
+            self.assertEqual(len(groups_small), 2)
+
+
+class TestPipelineAndClean(JunkTestBase):
+    def test_report_select_verify_clean(self) -> None:
+        cfg = Path(self._tmp.name) / "rules.json"
+        cfg.write_text(json.dumps(self.rules), encoding="utf-8")
+        rep = run_junk_scan([str(self.root)], config_path=str(cfg))
+        self.assertEqual(rep.config_path, str(cfg))
+        out = Path(self._tmp.name) / "r.json"
+        rep.save(str(out))
+        data = load_report(str(out))
+        self.assertIn("temp", data["summary"])
+        self.assertTrue(data["top_dirs"])
+
+        targets = select_clean_targets(data)
+        self.assertTrue(targets)
+        self.assertTrue(all(t["risk"] == "safe" for t in targets))
+        only_temp = select_clean_targets(data, categories={"temp"})
+        self.assertTrue(all(t["category"] == "temp" for t in only_temp))
+
+        # Safety checks
+        changed = next(t for t in targets if t["path"].endswith("a.tmp"))
+        (self.root / "a.tmp").write_bytes(b"changed!")
+        self.assertEqual(verify_target(changed, [str(self.root)], self.rules), "changed")
+        self.assertEqual(verify_target({"path": str(self.root), "kind": "dir"}, [str(self.root)], self.rules),
+                         "is_scan_root")
+        self.assertEqual(verify_target({"path": str(self.root / "keep_me"), "kind": "dir"}, [], self.rules),
+                         "protected")
+
+        recycled: list[str] = []
+
+        def fake_recycle(p: str):
+            recycled.append(p)
+            return True, "ok"
+
+        results = clean_targets(targets, roots=[str(self.root)], rules=self.rules, recycle=fake_recycle)
+        self.assertEqual(len(results), len(targets))
+        self.assertNotIn(str(self.root / "a.tmp"), recycled)  # refused: modified after scan
+        self.assertIn(str(self.root / "proj" / "__pycache__"), recycled)
+
+    def test_top_dirs(self) -> None:
+        dirs, files, _ = _scan(str(self.root))
+        rows = compute_top_dirs([str(self.root)], dirs, files, n=3, max_depth=1)
+        self.assertEqual(Path(rows[0]["path"]).name, "docs")  # 3004 B, the largest sub-folder
+        self.assertTrue(rows[0]["size"] >= rows[-1]["size"])
+        total_sub = sum(r["size"] for r in compute_top_dirs([str(self.root)], dirs, files, n=100, max_depth=1))
+        loose = sum(f["size_bytes"] for f in files if Path(f["folder"]) == self.root)
+        self.assertEqual(total_sub + loose, sum(f["size_bytes"] for f in files))
+
+    def test_cli_junk_and_dry_run(self) -> None:
+        out = Path(self._tmp.name) / "cli.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["--lang", "en", "junk", str(self.root), "-o", str(out), "--no-dupes"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.is_file())
+        self.assertIn("Report saved", buf.getvalue())
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch("scan_files.win_platform.move_to_recycle_bin") as mv:
+            rc = cli_main(["--lang", "en", "clean", str(out)])
+        self.assertEqual(rc, 0)
+        mv.assert_not_called()
+        self.assertIn("preview", buf.getvalue())
+        self.assertTrue((self.root / "a.tmp").exists())
+
+
+class TestScannerSafety(unittest.TestCase):
+    def test_symlinked_dir_not_followed_and_unreadable_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "real").mkdir()
+            (d / "real" / "f.bin").write_bytes(b"x" * 10)
+            try:
+                os.symlink(d / "real", d / "alias", target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available")
+            dirs, files, prog = _scan(td)
+            self.assertEqual(sum(1 for f in files if f["name"] == "f.bin"), 1)
+
+            if os.name != "nt" and os.geteuid() != 0:
+                locked = d / "locked"
+                locked.mkdir()
+                locked.chmod(0)
+                try:
+                    _dirs, _files, prog = _scan(td)
+                    self.assertEqual(prog.skipped_dirs, 1)
+                finally:
+                    locked.chmod(0o755)
+
+
+if __name__ == "__main__":
+    unittest.main()

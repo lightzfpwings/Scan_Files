@@ -13,6 +13,9 @@ from .constants import FILTER_KEYS, MAX_UI_FILES, SCAN_MODE_FAST, SCAN_MODE_FULL
 from .folder_tree_index import FolderTreeIndex
 from .i18n import translate
 from .image_analyzer import build_folder_stats, evaluate_all_images
+from .junk_dialog import open_junk_dialog
+from .junk_rules import load_rules
+from .junk_scan import build_report
 from .scanner import ScanProgress, scan_folders_worker, verify_unchecked_worker
 from .table_views import filter_and_render_flat_tables
 from .tree_behaviors import TreeBehaviorMixin
@@ -316,6 +319,7 @@ class FolderScannerApp(TreeBehaviorMixin):
         if busy:
             self.btn_clean_corrupt.configure(state="disabled")
             self.btn_clean_compress.configure(state="disabled")
+            self.btn_junk.configure(state="disabled")
             self.w_btn_clear_res.configure(state="disabled")
         else:
             self._refresh_clean_buttons()
@@ -526,6 +530,82 @@ class FolderScannerApp(TreeBehaviorMixin):
         self._refresh_clean_buttons()
         self.apply_filters(refresh_pivot=True)
 
+    def start_junk_analysis(self) -> None:
+        """Run rule-based junk + duplicate analysis over the current scan results, then open the review dialog."""
+        if self.is_scanning or not (self.all_files or self.tree_index.nodes):
+            return
+        try:
+            rules, used_cfg = load_rules()
+        except ValueError as exc:
+            messagebox.showerror(self.tr("msg_err_title"), str(exc), parent=self.root)
+            return
+
+        self.is_scanning = True
+        self._stop_event.clear()
+        self._set_busy_state(True)
+        self._set_progress_target(0.0, snap=True)
+        self._set_status_smooth(self.tr("jk_analyzing"), pulse_bg="#E0F2FE")
+
+        roots = list(self.target_folders)
+        dir_records = list(self.tree_index.dir_records)
+        files = list(self.all_files)
+        progress = self._scan_progress
+
+        def on_phase(phase: str, done: int, total: int) -> None:
+            if phase == "dupes" and total and not self._closing:
+                self.root.after(
+                    0,
+                    lambda d=done, t=total: (
+                        self.status_var.set(self.tr("jk_dupes_progress", cur=d, total=t)),
+                        self._set_progress_target(100.0 * d / t),
+                    ),
+                )
+
+        def _worker():
+            rep, err = None, None
+            try:
+                rep = build_report(
+                    roots, dir_records, files, rules=rules, config_path=used_cfg,
+                    progress=progress, stop_event=self._stop_event, on_phase=on_phase,
+                )
+            except Exception as exc:  # surfaced to the user below
+                err = exc
+            if not self._closing:
+                self.root.after(0, self._on_junk_analysis_done, rep, err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_junk_analysis_done(self, report, err: Exception | None) -> None:
+        self.is_scanning = False
+        self._set_progress_target(100.0)
+        self._set_busy_state(False)
+        self.apply_filters(status_pulse="#ECFDF5")
+        if err is not None:
+            messagebox.showerror(self.tr("msg_err_title"), self.tr("msg_scan_err", err=err), parent=self.root)
+            return
+        if report is not None:
+            open_junk_dialog(self, report)
+
+    def on_paths_recycled(self, removed_paths: set[str]) -> None:
+        """Drop recycled files and folders (with everything under them) from the in-memory model."""
+        keys = {os.path.normcase(os.path.normpath(p)) for p in removed_paths}
+
+        def gone(path: str) -> bool:
+            cur = os.path.normcase(os.path.normpath(path))
+            while True:
+                if cur in keys:
+                    return True
+                parent = os.path.dirname(cur)
+                if parent == cur or not parent:
+                    return False
+                cur = parent
+
+        self.all_files = [f for f in self.all_files if not gone(f["full_path"])]
+        dir_records = [d for d in self.tree_index.dir_records if not gone(d["path"])]
+        self._evaluate_and_rebuild_models(roots=list(self.target_folders), dir_records=dir_records)
+        self._refresh_clean_buttons()
+        self.apply_filters(refresh_pivot=True)
+
     def _refresh_clean_buttons(self) -> None:
         bad_cnt = sum(1 for f in self.all_files if f["is_corrupt"])
         comp_cnt = sum(1 for f in self.all_files if f["is_compressed"])
@@ -540,7 +620,15 @@ class FolderScannerApp(TreeBehaviorMixin):
         )
         self.btn_clean_compress.pack_forget()
         self.btn_clean_corrupt.pack_forget()
+        self.btn_junk.pack_forget()
         gap = self.dp(6)
+        has_scan = bool(self.all_files or self.tree_index.nodes)
+        self.btn_junk.configure(
+            text=self.tr("btn_junk"),
+            state="normal" if (has_scan and not self.is_scanning) else "disabled",
+        )
+        if has_scan:
+            self.btn_junk.pack(side="right", padx=(0, gap))
         if comp_cnt > 0:
             self.btn_clean_compress.pack(side="right", padx=(0, gap))
         if bad_cnt > 0:
@@ -593,6 +681,8 @@ class FolderScannerApp(TreeBehaviorMixin):
         total_bad = sum(1 for x in self.all_files if x["is_corrupt"])
         total_comp = sum(1 for x in self.all_files if x["is_compressed"])
         trunc_note = self.tr("st_trunc", max_n=MAX_UI_FILES) if len(f_files) > MAX_UI_FILES else ""
+        if self._scan_progress.skipped_dirs:
+            trunc_note += self.tr("jk_skipped_note", n=self._scan_progress.skipped_dirs)
         stop_note = self.tr("st_stopped_tag") if self._was_stopped_early else ""
         mode_tag = self.tr("st_mode_fast_tag") if self._last_scan_mode == SCAN_MODE_FAST else ""
         if self.all_files or self.tree_index.nodes or self._was_stopped_early:

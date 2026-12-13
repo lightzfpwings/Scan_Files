@@ -26,3 +26,7 @@ dist/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Personal junk-rule overrides & generated junk reports
+junk_rules.json
+junk_report_*.json

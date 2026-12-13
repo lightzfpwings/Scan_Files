@@ -624,6 +624,22 @@ def _build_filter_bar(app) -> None:
     )
     app.w_btn_clear_res.pack(side="right")
 
+    app.btn_junk = RoundedButton(
+        app.w_right_filter,
+        image=app.icons.get("issues", 16),
+        command=app.start_junk_analysis,
+        variant="subtle",
+        font=app.cell_font,
+        height=bar2_h,
+        radius=bar2_r,
+        pad_x=dp(11),
+        state="disabled",
+        dpi_scale=app.dpi_scale,
+        fixed_height=True,
+        frame_ms=app._frame_ms,
+        parent_bg=PALETTE["card_bg"],
+    )
+
     app.btn_clean_compress = RoundedButton(
         app.w_right_filter,
         image=app.icons.get("compress", 16),
