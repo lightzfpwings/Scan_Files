@@ -219,16 +219,18 @@ class TestPipelineAndClean(JunkTestBase):
 
     def test_cli_junk_and_dry_run(self) -> None:
         out = Path(self._tmp.name) / "cli.json"
+        cfg = Path(self._tmp.name) / "rules.json"
+        cfg.write_text(json.dumps(self.rules), encoding="utf-8")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = cli_main(["--lang", "en", "junk", str(self.root), "-o", str(out), "--no-dupes"])
+            rc = cli_main(["--lang", "en", "junk", str(self.root), "-o", str(out), "--no-dupes", "--config", str(cfg)])
         self.assertEqual(rc, 0)
         self.assertTrue(out.is_file())
         self.assertIn("Report saved", buf.getvalue())
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), mock.patch("scan_files.win_platform.move_to_recycle_bin") as mv:
-            rc = cli_main(["--lang", "en", "clean", str(out)])
+            rc = cli_main(["--lang", "en", "clean", str(out), "--config", str(cfg)])
         self.assertEqual(rc, 0)
         mv.assert_not_called()
         self.assertIn("preview", buf.getvalue())
@@ -290,12 +292,46 @@ class TestRegressionsFromRealScan(JunkTestBase):
         old_dir.mkdir()
         (old_dir / "o.bin").write_bytes(b"o")
         os.utime(old_dir / "o.bin", (OLD, OLD))
+        os.utime(old_dir, (OLD, OLD))
+        (self.root / "fake_temp" / "new_empty").mkdir()  # empty but just created
+        deep = self.root / "fake_temp" / "old_sess" / "pkg" / "__pycache__"
+        deep.mkdir(parents=True)
+        (deep / "m.pyc").write_bytes(b"c")
         dirs, files, _ = _scan(str(self.root))
         items = {Path(it.path).name: it for it in analyze_junk([str(self.root)], dirs, files, self.rules)}
-        self.assertTrue(items["old_sess"].selected)
+        self.assertFalse(items["new_empty"].selected)
+        self.assertEqual(items["new_empty"].reason, "cache_root_recent")
+        # old_sess now holds a fresh file -> the whole folder is recent
+        self.assertFalse(items["old_sess"].selected)
         self.assertEqual(items["sess1"].reason, "cache_root_recent")
         self.assertFalse(items["sess1"].selected)
         self.assertFalse(items["loose.dat"].selected)
+
+    def test_old_temp_content_preselected(self) -> None:
+        old_dir = self.root / "fake_temp" / "old_sess"
+        old_dir.mkdir()
+        (old_dir / "o.bin").write_bytes(b"o")
+        os.utime(old_dir / "o.bin", (OLD, OLD))
+        os.utime(old_dir, (OLD, OLD))
+        dirs, files, _ = _scan(str(self.root))
+        items = {Path(it.path).name: it for it in analyze_junk([str(self.root)], dirs, files, self.rules)}
+        self.assertTrue(items["old_sess"].selected)
+
+    def test_recent_pycache_below_cache_root_tainted_child(self) -> None:
+        # A cache-root child that cannot be flagged whole (holds a junction) -> deeper items evaluated alone
+        host = self.root / "fake_temp" / "host"
+        (host / "__pycache__").mkdir(parents=True)
+        (host / "__pycache__" / "x.pyc").write_bytes(b"c")
+        (host / "f.tmp").write_bytes(b"t")
+        dirs, files, _ = _scan(str(self.root))
+        for rec in dirs:
+            if Path(rec["path"]).name == "host":
+                rec["junctions"] = 1
+        items = {Path(it.path).name: it for it in analyze_junk([str(self.root)], dirs, files, self.rules)}
+        self.assertNotIn("host", items)
+        self.assertEqual(items["__pycache__"].reason, "cache_root_recent")
+        self.assertFalse(items["__pycache__"].selected)
+        self.assertFalse(items["f.tmp"].selected)
 
 
 class TestScannerSafety(unittest.TestCase):

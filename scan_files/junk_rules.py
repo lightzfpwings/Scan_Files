@@ -365,6 +365,18 @@ def analyze_junk(
             return RISK_REVIEW, "cache_root_recent"
         return RISK_SAFE, "cache_root_child"
 
+    def dir_newest(key: str) -> float:
+        """Newest mtime of the folder itself and everything scanned below it (empty dirs have no files)."""
+        newest = agg.get(key, [0, 0, 0.0])[2]
+        try:
+            newest = max(newest, os.stat(dir_keys[key]["path"]).st_mtime)
+        except OSError:
+            pass
+        return newest
+
+    def under_cache_recent(croot: str | None, newest: float) -> bool:
+        return croot is not None and bool(newest) and now - newest < c.cache_root_age_s
+
     for k in sorted(dir_keys, key=lambda x: x.count(os.sep)):  # shallowest first
         if k in root_keys or is_claimed(k):
             continue
@@ -373,9 +385,13 @@ def analyze_junk(
         croot = _cache_root_of(k, c)
         name = os.path.basename(k)
         if croot is not None and os.path.dirname(k) == croot:
-            add_dir(k, "cache", *cache_child_risk(agg.get(k, [0, 0, 0.0])[2]))
+            add_dir(k, "cache", *cache_child_risk(dir_newest(k)))
         elif name in c.cache_safe_names:
-            add_dir(k, "cache", RISK_SAFE, "cache_dir_safe")
+            # Anything below a cache root (e.g. %TEMP%) that changed recently may be in use.
+            if under_cache_recent(croot, dir_newest(k)):
+                add_dir(k, "cache", RISK_REVIEW, "cache_root_recent")
+            else:
+                add_dir(k, "cache", RISK_SAFE, "cache_dir_safe")
         elif name in c.cache_review_names:
             add_dir(k, "cache", RISK_REVIEW, "cache_dir_review")
         elif c.flag_empty and agg.get(k, [0, 0])[1] == 0:
@@ -413,6 +429,8 @@ def analyze_junk(
             risk, reason = cache_child_risk(mtime)
         elif ext in c.temp_exts or name in c.temp_names or name.startswith(c.temp_prefixes):
             cat, risk, reason = "temp", RISK_SAFE, "temp_file"
+            if under_cache_recent(croot, mtime):
+                risk, reason = RISK_REVIEW, "cache_root_recent"
         elif ext in c.log_exts:
             cat, risk, reason = "log_dump", RISK_REVIEW, "log_dump"
         elif ext in c.installer_exts and age >= c.installer_age_s and in_download_dir(folder_key):
