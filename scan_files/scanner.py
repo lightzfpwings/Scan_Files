@@ -199,6 +199,9 @@ def scan_folders_worker(
                                 size_bytes = st.st_size
                                 size_kb = round(size_bytes / 1024, 1)
                                 mtime_ts = st.st_mtime
+                                # Creation time on Windows (st_birthtime on 3.12+, st_ctime before);
+                                # a file copied/extracted recently keeps an old mtime but gets a new one.
+                                ctime_ts = getattr(st, "st_birthtime", None) or st.st_ctime
                                 mtime_str = fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M")
                             except (OSError, OverflowError, ValueError):
                                 progress.skipped_files += 1
@@ -233,6 +236,7 @@ def scan_folders_worker(
                                 "status": "-",
                                 "size_kb": size_kb,
                                 "mtime_ts": mtime_ts,
+                                "ctime_ts": ctime_ts,
                                 "mtime": mtime_str,
                                 "folder": norm_dir,
                                 "folder_lower": norm_dir_lower,

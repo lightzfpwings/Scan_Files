@@ -314,8 +314,22 @@ class TestRegressionsFromRealScan(JunkTestBase):
         os.utime(old_dir / "o.bin", (OLD, OLD))
         os.utime(old_dir, (OLD, OLD))
         dirs, files, _ = _scan(str(self.root))
-        items = {Path(it.path).name: it for it in analyze_junk([str(self.root)], dirs, files, self.rules)}
+        # utime() refreshes ctime on POSIX, so evaluate "3 days later" to make the content old everywhere.
+        later = time.time() + 3 * 86400
+        items = {Path(it.path).name: it for it in analyze_junk([str(self.root)], dirs, files, self.rules, now=later)}
         self.assertTrue(items["old_sess"].selected)
+
+    def test_freshly_copied_old_file_not_preselected(self) -> None:
+        # e.g. a DLL extracted into %TEMP% today that keeps its original (old) modification time
+        copied = self.root / "fake_temp" / "shell32.dll"
+        copied.write_bytes(b"MZ" * 10)
+        os.utime(copied, (OLD, OLD))
+        dirs, files, _ = _scan(str(self.root))
+        rec = next(f for f in files if f["name"] == "shell32.dll")
+        self.assertGreater(rec["ctime_ts"], OLD + 86400)
+        items = {Path(it.path).name: it for it in analyze_junk([str(self.root)], dirs, files, self.rules)}
+        self.assertEqual(items["shell32.dll"].reason, "cache_root_recent")
+        self.assertFalse(items["shell32.dll"].selected)
 
     def test_recent_pycache_below_cache_root_tainted_child(self) -> None:
         # A cache-root child that cannot be flagged whole (holds a junction) -> deeper items evaluated alone

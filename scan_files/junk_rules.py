@@ -299,22 +299,29 @@ def analyze_junk(
     for f in all_files:
         files_by_dir.setdefault(path_key(f["folder"]), []).append(f)
 
-    # Subtree aggregates (size, count, newest mtime) — process deepest first.
+    def activity(f: dict) -> float:
+        """Latest of modification and creation time (used for "is it in use?" decisions)."""
+        return max(f["mtime_ts"], f.get("ctime_ts") or 0.0)
+
+    # Subtree aggregates (size, count, newest mtime, newest activity) — process deepest first.
     agg: dict[str, list[float]] = {}
     for k in sorted(dir_keys, key=lambda x: x.count(os.sep), reverse=True):
         size = cnt = 0
         newest = 0.0
+        active = 0.0
         for f in files_by_dir.get(k, ()):
             size += f["size_bytes"]
             cnt += 1
             newest = max(newest, f["mtime_ts"])
+            active = max(active, activity(f))
         for ch in children.get(k, ()):
             a = agg.get(ch)
             if a:
                 size += a[0]
                 cnt += a[1]
                 newest = max(newest, a[2])
-        agg[k] = [size, cnt, newest]
+                active = max(active, a[3])
+        agg[k] = [size, cnt, newest, active]
 
     # "Tainted" dirs may never be flagged as a whole: they are/contain something protected,
     # a cache root, or an NTFS junction. Their children are still evaluated individually.
@@ -355,7 +362,7 @@ def analyze_junk(
 
     def add_dir(key: str, category: str, risk: str, reason: str) -> None:
         rec = dir_keys[key]
-        size, cnt, newest = agg.get(key, [0, 0, 0.0])
+        size, cnt, newest = agg.get(key, [0, 0, 0.0, 0.0])[:3]
         items.append(JunkItem(category, risk, "dir", rec["path"], int(size), newest, reason, int(cnt),
                               selected=(risk == RISK_SAFE)))
         claimed.add(key)
@@ -366,10 +373,11 @@ def analyze_junk(
         return RISK_SAFE, "cache_root_child"
 
     def dir_newest(key: str) -> float:
-        """Newest mtime of the folder itself and everything scanned below it (empty dirs have no files)."""
-        newest = agg.get(key, [0, 0, 0.0])[2]
+        """Latest activity (mtime or creation time) of the folder itself and everything scanned below it."""
+        newest = agg.get(key, [0, 0, 0.0, 0.0])[3]
         try:
-            newest = max(newest, os.stat(dir_keys[key]["path"]).st_mtime)
+            st = os.stat(dir_keys[key]["path"])
+            newest = max(newest, st.st_mtime, getattr(st, "st_birthtime", None) or st.st_ctime)
         except OSError:
             pass
         return newest
@@ -426,10 +434,10 @@ def analyze_junk(
         cat = risk = reason = None
         if croot is not None and folder_key == croot:
             cat = "cache"
-            risk, reason = cache_child_risk(mtime)
+            risk, reason = cache_child_risk(activity(f))
         elif ext in c.temp_exts or name in c.temp_names or name.startswith(c.temp_prefixes):
             cat, risk, reason = "temp", RISK_SAFE, "temp_file"
-            if under_cache_recent(croot, mtime):
+            if under_cache_recent(croot, activity(f)):
                 risk, reason = RISK_REVIEW, "cache_root_recent"
         elif ext in c.log_exts:
             cat, risk, reason = "log_dump", RISK_REVIEW, "log_dump"
